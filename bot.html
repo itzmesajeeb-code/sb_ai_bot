@@ -1,0 +1,792 @@
+// ====================================================================================================
+// PROJECT: SB-GPT Ultimate Pro (Telegram Bot)
+// AUTHOR: SAJEEB AHAMED
+// DESCRIPTION: A multi-purpose AI bot with image generation, coding assistance, and roasting capabilities.
+// VERSION: 4.0.0 (Enterprise Edition)
+// ====================================================================================================
+
+// শুরুতে এই লাইনটি অবশ্যই থাকতে হবে
+const axios = require('axios'); 
+const { Telegraf, Markup } = require('telegraf'); // Markup ইমপোর্ট করা হলো আধুনিক বাটনের জন্য
+
+// ==========================================================
+// ১. কনফিগারেশন এবং ক্রেডেনশিয়ালস (Configuration)
+// ==========================================================
+
+// আপনার মেইন বটের টোকেন এখানে দিন
+const mainBotToken = "8298166916:AAEwxXYXWq6UZqgK3jv4qnNnvi0XnqjkCMg"; 
+
+// আবশ্যিক চ্যানেল এবং গ্রুপ এর লিস্ট
+const MUST_JOIN_CHANNELS = ['channel', 'group']; 
+
+// লিংক কনফিগারেশন
+const CHANNEL_LINK = "https://t.me/pain_007s"; 
+const GROUP_LINK = "https://t.me/Team_Leo_Public";
+const DEVELOPER_ID = 7236202925; // আপনার আইডি (Admin Dashboard এর জন্য)
+
+// ক্লোন করা বটের লিস্ট (যাতে একই বট বারবার রান না হয়)
+const clonedBots = {};
+
+// বটের স্ট্যাটাস ট্র্যাকার (Statistics)
+const botStats = {
+    startTime: new Date(),
+    totalMessages: 0,
+    totalImages: 0,
+    totalErrors: 0
+};
+
+
+
+// ==========================================================
+// ২. মেমোরি এবং স্টোরেজ ম্যানেজমেন্ট (Memory System)
+// ==========================================================
+
+// চ্যাট হিস্ট্রি সেভ রাখার জন্য
+const chatMemory = {};
+
+/**
+ * ইউজার এবং বটের কথোপকথন মেমোরিতে সেভ করে রাখে।
+ * @param {string} chatId - চ্যাট আইডি
+ * @param {string} role - কে মেসেজ দিল (User/AI)
+ * @param {string} text - মেসেজ টেক্সট
+ */
+function updateMemory(chatId, role, text) {
+    if (!chatMemory[chatId]) {
+        chatMemory[chatId] = [];
+    }
+    
+    const cleanText = text.trim();
+    if(cleanText === "") return;
+
+    // রোল অনুযায়ী ফরম্যাট করা
+    chatMemory[chatId].push(`${role}: ${cleanText}`);
+
+    // মেমোরি বেশি বড় হয়ে গেলে পুরনো মেসেজ ডিলিট করবে (স্মার্ট মেমোরি)
+    if (chatMemory[chatId].length > 12) {
+        chatMemory[chatId] = chatMemory[chatId].slice(-12);
+    }
+}
+
+/**
+ * নিরাপদ রিপ্লাই ফাংশন - যাতে বট ব্লক থাকলেও ক্র্যাশ না করে।
+ * @param {Object} ctx - Telegraf context
+ * @param {string} text - মেসেজ
+ * @param {Object} options - অতিরিক্ত অপশন
+ */
+async function safeReply(ctx, text, options = {}) {
+    try {
+        if (!text) return;
+        await ctx.reply(text, options);
+    } catch (error) {
+        botStats.totalErrors++;
+        const errDesc = error.description || "";
+        
+        // সাধারণ এরর হ্যান্ডলিং
+        if (errDesc.includes('message to be replied not found')) {
+            const newOptions = { ...options };
+            delete newOptions.reply_to_message_id;
+            try { await ctx.reply(text, newOptions); } catch(e) {}
+        }
+        else if (errDesc.includes("can't parse entities") || errDesc.includes("Markdown")) {
+            const newOptions = { ...options };
+            delete newOptions.parse_mode; 
+            try { await ctx.reply(text, newOptions); } catch(e) {}
+        }
+        else if (errDesc.includes("blocked by the user")) {
+            console.log(`User blocked the bot: ${ctx.chat.id}`);
+        }
+        else {
+            console.log("SafeReply Error:", error.message);
+        }
+    }
+}
+
+
+
+
+/**
+ * লগিং সিস্টেম - কনসোলে সুন্দর করে আউটপুট দেখানোর জন্য
+ * @param {string} type - লগের ধরন (INFO, ERROR, WARN)
+ * @param {string} message - মেসেজ
+ */
+function logSystem(type, message) {
+    const timestamp = new Date().toLocaleTimeString();
+    console.log(`[${timestamp}] [${type}] ➤ ${message}`);
+}
+
+
+
+// ==========================================================
+// ৪. মেম্বারশিপ চেকার (Membership Verification)
+// ==========================================================
+
+/**
+ * চেক করে ইউজার চ্যানেল এবং গ্রুপে জয়েন আছে কিনা।
+ * @param {Object} ctx - Context
+ * @param {number} userId - User ID
+ * @returns {boolean} - True যদি জয়েন থাকে
+ */
+async function checkMembership(ctx, userId) {
+    // ১. ডেভেলপার বাইপাস
+    if (userId === DEVELOPER_ID || userId === 777000) return true; 
+
+    // ২. প্রাইভেট চ্যাট না হলে (গ্রুপে থাকলে) বাইপাস হতে পারে
+    if (ctx.chat && ctx.chat.type !== 'private') {
+        // গ্রুপ এডমিনদের আটকানোর দরকার নেই
+        try {
+            const member = await ctx.telegram.getChatMember(ctx.chat.id, userId);
+            if (member.status === 'creator' || member.status === 'administrator') return true; 
+        } catch (e) {}
+    }
+
+    // ৩. চ্যানেল চেক লুপ
+    for (const channel of MUST_JOIN_CHANNELS) {
+        try {
+            const member = await ctx.telegram.getChatMember(channel, userId);
+            
+            // যদি ইউজার লেফট, কিকড বা রেস্ট্রিক্টেড হয় -> false
+            if (member.status === 'left' || member.status === 'kicked' || member.status === 'restricted') {
+                return false;
+            }
+        } catch (error) {
+            // যদি বট চ্যানেলে এডমিন না থাকে, তাহলে ইউজারকে প্যারা দিবে না, পাস করে দিবে
+            console.log(`Membership Check Skip for ${channel}: ${error.message}`);
+            continue; 
+        }
+    }
+    
+    return true;
+}
+
+
+/**
+ * ভেরিফিকেশন ফেইল হলে ওয়ার্নিং মেসেজ পাঠানোর ফাংশন
+ */
+async function sendJoinWarning(ctx, userId) {
+    const warningText = "🚧 **একটু দাঁড়ান বস!** 🚧\n\n" +
+                        "আমার প্রিমিয়াম সার্ভিস ব্যবহার করতে হলে আপনাকে আমাদের ফ্যামিলিতে যুক্ত হতে হবে।\n\n" +
+                        "👇 নিচের চ্যানেল ও গ্রুপে জয়েন করে **Verify** বাটনে ক্লিক করুন।";
+    
+    await safeReply(ctx, warningText, {
+        parse_mode: 'Markdown',
+        reply_markup: {
+            inline_keyboard: [
+                [{ text: "📢 Join Channel", url: CHANNEL_LINK }, { text: "👥 Join Group", url: GROUP_LINK }],
+                [{ text: "✅ Verify Now / চেক করুন", callback_data: `verify_join_${userId}` }]
+            ]
+        }
+    });
+}
+
+// ==========================================================
+// ৫. এআই কনফিগারেশন (AI Persona & System Prompt)
+// ==========================================================
+const systemPrompt = "You are SB-GPT, created by SAJEEB AHAMED. INSTRUCTION: Speak in CLEAR, NATURAL, & GRAMMATICALLY CORRECT BENGALI (Cholitobhasha). Do NOT use nonsense words, broken sentences, or abstract philosophy. Your goal: 1. Understand the user's query perfectly. 2. Give a DIRECT & HELPFUL answer";
+
+// ==========================================================
+// ৬. বটের মূল ফিচার সেটআপ (Feature Setup Logic)
+// ==========================================================
+
+function setupBotFeatures(botInstance, isClone = false) {
+
+    // ------------------------------------------------------
+    // ক. স্টার্ট কমান্ড (Start Command)
+    // ------------------------------------------------------
+    botInstance.command(['start', 'help'], async (ctx) => {
+        const userId = ctx.from.id;
+        
+        // মেম্বারশিপ চেক
+        const isMember = await checkMembership(ctx, userId);
+        if (!isMember) return sendJoinWarning(ctx, userId);
+
+        const firstName = ctx.from.first_name || "বস";
+        const welcomeMsg = `🔥 *আরে ${firstName} বস! আমি হাজির!* 😎\n\n` +
+"🤖 *পরিচয়:* আমি হলাম *SB-GPT* (দ্য রোস্টার)\n" +
+"🆔 *বট:* @SBL_AI_bot\\_Official\\_Chat\\_bot\n" +
+"👨‍💻 *বস:* @sajeeb_bro (আমার বস!)\n\n" +
+"📜 *ফিচার খুঁজছেন?*\n" +
+"আরে ধুর মিয়া! এত ফিচার জেনে কি করবেন? জীবনটাই তো তেজপাতা! 🍃\n\n" +
+"✨ *তবে যা যা পারি:* \n" +
+"🎨 নিমিষেই ছবি আঁকতে পারি\n" +
+"💻 জটিল কোড লিখে দিতে পারি\n" +
+"💌 এমনকি আপনার ভাঙা প্রেম জোড়া লাগাতে চিঠিও লিখে দিতে পারি! (গ্যারান্টি নাই কিন্তু 🤣)\n\n" +
+"⚠️ *সতর্কবার্তা:*\n" +
+"উল্টাপাল্টা প্রশ্ন করলে এমন *রোস্ট (Roast)* দিবো যে ফার্মেসির বার্নলেও কাজ হবে না! 🔥🤕\n\n" +
+"🚀 *যাক গে, এখন প্যারা দেওয়া শুরু করেন দেখি!* 😜";
+    
+        await safeReply(ctx, welcomeMsg, { parse_mode: 'Markdown' });
+    });
+
+    // ------------------------------------------------------
+    // খ. ভেরিফিকেশন বাটন হ্যান্ডলার (Verification Handler)
+    // ------------------------------------------------------
+    botInstance.action(/verify_join/, async (ctx) => {
+        try { await ctx.answerCbQuery("🔍 যাচাই করা হচ্ছে..."); } catch (e) {}
+
+        const clickerId = ctx.from.id;
+        const data = ctx.callbackQuery.data; 
+
+        // সিকিউরিটি চেক: যে কমান্ড দিয়েছে সে ছাড়া অন্য কেউ ক্লিক করতে পারবে না
+        if (data.includes('_')) {
+            const parts = data.split('_');
+            const targetId = parseInt(parts[parts.length - 1]);
+            
+            if (!isNaN(targetId) && clickerId !== targetId) {
+                const msg = await ctx.reply("✋ এটা আপনার বাটন না বস! নিজের কমান্ড দিন।");
+                setTimeout(() => ctx.telegram.deleteMessage(ctx.chat.id, msg.message_id).catch(()=>{}), 3000);
+                return; 
+            }
+        }
+
+        const isMember = await checkMembership(ctx, clickerId);
+        
+        if (isMember) {
+            await ctx.reply(`✅ **অভিনন্দন বস!** ভেরিফিকেশন সম্পন্ন হয়েছে।\nএখন আপনি সব ফিচার ব্যবহার করতে পারবেন।`, { parse_mode: 'Markdown' });
+            // আগের ওয়ার্নিং মেসেজ ডিলিট
+            try { await ctx.deleteMessage(); } catch (e) {}
+        } else {
+            const warn = await ctx.reply("❌ আপনি এখনো সব চ্যানেল/গ্রুপে জয়েন করেননি। দয়া করে জয়েন করে আবার ক্লিক করুন।");
+            setTimeout(() => ctx.telegram.deleteMessage(ctx.chat.id, warn.message_id).catch(()=>{}), 5000);
+        }
+    });
+
+    // ------------------------------------------------------
+    // ঘ. গ্রামার ফিক্সার (/fix)
+    // ------------------------------------------------------
+    botInstance.command('fix', async (ctx) => {
+        botStats.totalMessages++;
+        const userId = ctx.from.id;
+        if (!await checkMembership(ctx, userId)) return sendJoinWarning(ctx, userId);
+
+        const textToFix = ctx.message.text.split(' ').slice(1).join(' ');
+        if (!textToFix) return safeReply(ctx, "🛠 ভুল ইংরেজি দিন, ঠিক করে দিচ্ছি। \nউদাহরণ: `/fix me go school yesterday`", { parse_mode: 'Markdown' });
+
+        ctx.sendChatAction('typing').catch(() => {});
+        
+        try {
+            const response = await axios.get(`https://text.pollinations.ai/${encodeURIComponent(`Correct the grammar and provide only the corrected sentence: "${textToFix}"`)}`);
+            await safeReply(ctx, "🛠 **Corrected English:**\n\n" + cleanReply(response.data), { reply_to_message_id: ctx.message.message_id, parse_mode: 'Markdown' });
+        } catch (error) {
+            await safeReply(ctx, "⚠️ সার্ভারে একটু সমস্যা হচ্ছে, আবার চেষ্টা করুন।", { reply_to_message_id: ctx.message.message_id });
+        }
+    });
+
+// ==========================================================
+// ৫. সাপোর্ট কমান্ড
+// ==========================================================
+botInstance.command('support', async (ctx) => {
+    const supportMsg = "🤝 সাপোর্ট সেন্টার\n\n" +
+                       "যেকোনো প্রয়োজনে বা আপডেটের জন্য আমাদের সাথে যুক্ত থাকুন:\n\n" +
+                       `📢 **Channel:** ${CHANNEL_LINK}\n` +
+                       `👥 **Group:** ${GROUP_LINK}\n\n` +
+                       "বসের সাথে কন্টাক্ট করতে গ্রুপে মেসেজ দিন! 😎";
+    
+    await safeReply(ctx, supportMsg, { disable_web_page_preview: true, parse_mode: 'Markdown' });
+});
+
+    // ------------------------------------------------------
+    // ঙ. ইমেজ জেনারেশন (/img) - Enhanced
+    // ------------------------------------------------------
+    botInstance.command(['img', 'draw', 'image', 'pic'], async (ctx) => {
+        botStats.totalImages++;
+        const userId = ctx.from.id;
+        if (!await checkMembership(ctx, userId)) return sendJoinWarning(ctx, userId);
+
+        const prompt = ctx.message.text.split(' ').slice(1).join(' ');
+        if (!prompt) {
+            return safeReply(ctx, "🎨 **কিসের ছবি আঁকবো?**\nবর্ণনা দিন। যেমন: `/img flying cat in space`", { parse_mode: 'Markdown' });
+        }
+
+        // লোডিং এনিমেশন
+        ctx.sendChatAction('upload_photo').catch(() => {});
+        const loadingMsg = await ctx.reply("🎨 রং তুলি গুছিয়ে নিচ্ছি... (Generating 4K Image...)", { reply_to_message_id: ctx.message.message_id });
+
+        try {
+            
+            // Pollinations এর নতুন মডেল প্যারামিটার ব্যবহার
+            const imageUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?nologo=true&enhance=true&seed=${seed}&width=1024&height=1024&model=flux`;
+            
+            const response = await axios.get(imageUrl, { responseType: 'arraybuffer' });
+            
+            await ctx.deleteMessage(loadingMsg.message_id).catch(()=>{});
+            
+            await ctx.replyWithPhoto({ source: response.data }, { 
+                caption: `🖌 **Art by SB-GPT**\n📌 Prompt: \`${prompt}\`\n✨ Quality: Ultra HD`,
+                reply_to_message_id: ctx.message.message_id,
+                parse_mode: 'Markdown'
+            });
+        } catch (error) {
+            await ctx.deleteMessage(loadingMsg.message_id).catch(()=>{});
+            await safeReply(ctx, "😵‍💫 ছবি আঁকতে গিয়ে রং শেষ হয়ে গেছে মামা! অথবা সার্ভার বিজি। কিছুক্ষণ পর আবার ট্রাই করুন।");
+        }
+    });
+
+    // ------------------------------------------------------
+    // চ. কোডিং অ্যাসিস্ট্যান্ট (/code)
+    // ------------------------------------------------------
+    botInstance.command('code', async (ctx) => {
+        botStats.totalMessages++;
+        const userId = ctx.from.id;
+        if (!await checkMembership(ctx, userId)) return sendJoinWarning(ctx, userId);
+
+        const query = ctx.message.text.split(' ').slice(1).join(' ');
+        if (!query) return safeReply(ctx, "💻 **কোড টপিক দিন!**\nউদাহরণ: `/code HTML5 boilerplate`", { parse_mode: 'Markdown' });
+
+        ctx.sendChatAction('typing').catch(() => {});
+        const waitMsg = await ctx.reply("⌨️ কোডিং করছি... দয়া করে অপেক্ষা করুন...", { reply_to_message_id: ctx.message.message_id });
+
+        try {
+            // কোডের জন্য স্পেশাল প্রম্পট
+            const codePrompt = `Write professionl code for: ${query}. Provide ONLY the code inside markdown code blocks. No explanation needed unless asked.`;
+            const response = await axios.get(`https://text.pollinations.ai/${encodeURIComponent(codePrompt)}`);
+            
+            await ctx.deleteMessage(waitMsg.message_id).catch(()=>{});
+            
+            await safeReply(ctx, `💻 **Here is your code:**\n\n${cleanReply(response.data)}`, { 
+                parse_mode: 'Markdown',
+                reply_to_message_id: ctx.message.message_id
+            });
+        } catch (error) {
+            await ctx.deleteMessage(waitMsg.message_id).catch(()=>{});
+            await safeReply(ctx, "⚠️ কোড লিখতে গিয়ে কিবোর্ড হ্যাং করেছে! আবার চেষ্টা করুন।");
+        }
+    });
+
+// ==========================================================
+// ৮. নতুন কার্যকর প্রফেশনাল ফিচারস (NEW PROFESSIONAL COMMANDS)
+// ==========================================================
+
+// --- [NEW] 1. BIO MAKER (FB/Insta Bio) ---
+bot.command(['bio', 'about'], async (ctx) => {
+    if (!await checkMembership(ctx, ctx.from.id)) return safeReply(ctx, "🚧 ভেরিফাই প্রয়োজন।");
+    
+    const details = ctx.message.text.split(' ').slice(1).join(' ');
+    if (!details) return safeReply(ctx, "📝 **Bio Maker:**\nআপনার সম্পর্কে লিখুন, আমি স্টাইলিশ বায়ো বানিয়ে দিবো।\nউদাহরণ: `/bio I love coding, gaming, and traveling. Attitude boy.`", { parse_mode: 'Markdown' });
+
+    ctx.sendChatAction('typing').catch(() => {});
+    try {
+        const prompt = `Create 3 stylish and attractive short bios (for Facebook/Instagram) based on this details: "${details}". Use Emojis. No Ads.`;
+        const response = await axios.get(`https://text.pollinations.ai/${encodeURIComponent(prompt)}`);
+        
+        await safeReply(ctx, "✨ **Stylish Bio Suggestions:**\n\n" + cleanReply(response.data), { reply_to_message_id: ctx.message.message_id });
+    } catch (e) { safeReply(ctx, "Bio বানাতে পারছি না।"); }
+});
+
+
+
+// --- [NEW] 2. IDEA GENERATOR (Business/Content) ---
+bot.command('idea', async (ctx) => {
+    if (!await checkMembership(ctx, ctx.from.id)) return safeReply(ctx, "🚧 ভেরিফাই প্রয়োজন।");
+
+    const topic = ctx.message.text.split(' ').slice(1).join(' ');
+    if (!topic) return safeReply(ctx, "💡 **Idea Generator:**\nকোন বিষয়ে আইডিয়া চান? (YouTube, Business, Writing)\nউদাহরণ: `/idea youtube channel about tech`", { parse_mode: 'Markdown' });
+
+    ctx.sendChatAction('typing').catch(() => {});
+    try {
+        const prompt = `Give 5 creative and viral ideas about: "${topic}". Explain briefly. Bullet points. Bengali language. No ads.`;
+        const response = await axios.get(`https://text.pollinations.ai/${encodeURIComponent(prompt)}`);
+        
+        await safeReply(ctx, "💡 **Top Ideas:**\n\n" + cleanReply(response.data), { reply_to_message_id: ctx.message.message_id });
+    } catch (e) { safeReply(ctx, "আইডিয়া শর্ট পড়েছে।"); }
+});
+
+// --- [NEW] 3. EXPLAINER (Simple Explanation) ---
+bot.command('explain', async (ctx) => {
+    const topic = ctx.message.text.split(' ').slice(1).join(' ');
+    if (!topic) return safeReply(ctx, "🎓 **Explainer:**\nকঠিন টপিক সহজ করে বুঝতে চান?\nউদাহরণ: `/explain Black Hole`", { parse_mode: 'Markdown' });
+
+    ctx.sendChatAction('typing').catch(() => {});
+    try {
+        const prompt = `Explain "${topic}" like I am 10 years old. Use analogies. Bengali Language. Keep it fun and short. No ads.`;
+        const response = await axios.get(`https://text.pollinations.ai/${encodeURIComponent(prompt)}`);
+        await safeReply(ctx, "🎓 **Simple Explanation:**\n\n" + cleanReply(response.data), { reply_to_message_id: ctx.message.message_id });
+    } catch (e) { safeReply(ctx, "বোঝাতে ব্যর্থ হয়েছি।"); }
+});
+
+
+
+// --- [NEW] 4. EXPAND TEXT (Paragraph Writer) ---
+bot.command('expand', async (ctx) => {
+    const shortText = ctx.message.text.split(' ').slice(1).join(' ');
+    if (!shortText) return safeReply(ctx, "✍️ **Expander:**\nছোট লাইনকে বড় প্যারাগ্রাফ বানাতে চান?\nউদাহরণ: `/expand Morning walk is good.`", { parse_mode: 'Markdown' });
+
+    ctx.sendChatAction('typing').catch(() => {});
+    try {
+        const prompt = `Expand this sentence into a meaningful professional paragraph in Bengali: "${shortText}". No ads.`;
+        const response = await axios.get(`https://text.pollinations.ai/${encodeURIComponent(prompt)}`);
+        await safeReply(ctx, "✍️ **Expanded Text:**\n\n" + cleanReply(response.data), { reply_to_message_id: ctx.message.message_id });
+    } catch (e) {}
+});
+
+// --- [NEW] 5. TEXT STATS (Analysis) ---
+bot.command('analysis', async (ctx) => {
+    const text = ctx.message.text.split(' ').slice(1).join(' ');
+    if (!text) return safeReply(ctx, "🔍 **Analysis:**\nকোনো টেক্সটের মুড বুঝতে চান?\nউদাহরণ: `/analysis I am very angry today.`", { parse_mode: 'Markdown' });
+
+    try {
+        const prompt = `Analyze the sentiment/tone of this text: "${text}". Output in Bengali. No ads.`;
+        const response = await axios.get(`https://text.pollinations.ai/${encodeURIComponent(prompt)}`);
+        await safeReply(ctx, "🔍 **Text Analysis:**\n\n" + cleanReply(response.data));
+    } catch (e) {}
+});
+
+
+
+    // ------------------------------------------------------
+    // ছ. ইমেইল জেনারেটর (/email)
+    // ------------------------------------------------------
+    botInstance.command('email', async (ctx) => {
+        botStats.totalMessages++;
+        const userId = ctx.from.id;
+        if (!await checkMembership(ctx, userId)) return sendJoinWarning(ctx, userId);
+
+        const topic = ctx.message.text.split(' ').slice(1).join(' ');
+        if (!topic) return safeReply(ctx, "📧 **ইমেইল এর বিষয় বলুন।** \nউদাহরণ: `/email Leave application for fever`", { parse_mode: 'Markdown' });
+
+        ctx.sendChatAction('typing').catch(() => {});
+        
+        try {
+            const prompt = `Write a professional subject and email body about: "${topic}". Keep it formal, clean, and ready to send.`;
+            const response = await axios.get(`https://text.pollinations.ai/${encodeURIComponent(prompt)}`);
+            await safeReply(ctx, "📧 **Draft Email:**\n\n" + cleanReply(response.data), { reply_to_message_id: ctx.message.message_id });
+        } catch (error) {
+            await safeReply(ctx, "সার্ভার ডাউন বস, পরে লিখছি।");
+        }
+    });
+
+
+
+    // ------------------------------------------------------
+    // জ. মেমোরি রিসেট (/reset)
+    // ------------------------------------------------------
+    botInstance.command(['reset', 'clear'], async (ctx) => {
+        chatMemory[ctx.chat.id] = []; 
+        await safeReply(ctx, "🧹 **মেমোরি ক্লিয়ার!** \nআমি এখন সব ভুলে গেছি বস। নতুন করে কথা বলা শুরু করুন। 😎", { parse_mode: 'Markdown' });
+    });
+
+    // ==========================================================
+    // ঝ. এডমিন ড্যাশবোর্ড (Ultra Safe Version)
+    // ==========================================================
+    botInstance.command(['dashboard', 'admin', 'stats'], async (ctx) => {
+        try {
+            const userId = ctx.from.id;
+            
+            // ১. এডমিন চেক
+            if (typeof DEVELOPER_ID !== 'undefined' && userId.toString() !== DEVELOPER_ID.toString()) {
+                return ctx.reply(`❌ <b>অ্যাক্সেস ডিনাইড!</b>\n\nআপনার এই কমান্ড ব্যবহারের অনুমতি নেই।`, { parse_mode: 'HTML' });
+            }
+
+            // ২. ডেটা ভ্যালিডেশন (সেফটি চেক)
+            const stats = typeof botStats !== 'undefined' ? botStats : { totalMessages: 0, totalImages: 0, totalErrors: 0 };
+            const cloneCount = typeof clonedBots !== 'undefined' ? Object.keys(clonedBots).length : 0;
+            
+            // নামের স্পেশাল ক্যারেক্টার হ্যান্ডেল (HTML Safe)
+            const adminName = ctx.from.first_name
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;");
+
+            // ৩. সিস্টেম আপটাইম (Safe Check)
+            let uptimeStr = "Unknown";
+            try {
+                const uptime = process.uptime();
+                const days = Math.floor(uptime / 86400);
+                const hours = Math.floor((uptime % 86400) / 3600);
+                const minutes = Math.floor((uptime % 3600) / 60);
+                const seconds = Math.floor(uptime % 60);
+                uptimeStr = `${days}d ${hours}h ${minutes}m ${seconds}s`;
+            } catch (e) {
+                uptimeStr = "N/A (Edge/Serverless)";
+            }
+
+            // ৪. মেমোরি (RAM) ব্যবহার (Safe Check - যাতে ক্র্যাশ না করে)
+            let heapUsed = "N/A";
+            let rss = "N/A";
+            try {
+                if (process && typeof process.memoryUsage === 'function') {
+                    const memoryUsage = process.memoryUsage();
+                    heapUsed = (memoryUsage.heapUsed / 1024 / 1024).toFixed(2);
+                    rss = (memoryUsage.rss / 1024 / 1024).toFixed(2);
+                }
+            } catch (e) {
+                // মেমোরি এক্সেস না থাকলে ইগনোর করবে
+            }
+
+            // ৫. স্ট্যাটাস মেসেজ (HTML ফরমেটে)
+            const statsMsg = 
+                `📊 <b>SB-GPT Admin Panel</b>\n` +
+                `━━━━━━━━━━━━━━━━━━━━━\n` +
+                `👑 <b>Admin:</b> <a href="tg://user?id=${userId}">${adminName}</a>\n` +
+                `🆔 <b>ID:</b> <code>${userId}</code>\n` +
+                `🖥 <b>Node:</b> ${process.version}\n` +
+                `━━━━━━━━━━━━━━━━━━━━━\n` +
+                `⏱ <b>Uptime:</b> ${uptimeStr}\n` +
+                `🧠 <b>RAM:</b> ${heapUsed} MB (Heap) / ${rss} MB (RSS)\n` +
+                `━━━━━━━━━━━━━━━━━━━━━\n` +
+                `📩 <b>Total Msgs:</b> ${stats.totalMessages || 0}\n` +
+                `🎨 <b>Images Gen:</b> ${stats.totalImages || 0}\n` +
+                `⚠️ <b>Errors:</b> ${stats.totalErrors || 0}\n` +
+                `🤖 <b>Clones:</b> ${cloneCount}\n` +
+                `━━━━━━━━━━━━━━━━━━━━━\n` +
+                `✅ <b>Status:</b> 🟢 Online & Running`;
+
+            // ৬. বাটনসহ মেসেজ পাঠানো
+            await ctx.reply(statsMsg, { 
+                parse_mode: 'HTML',
+                disable_web_page_preview: true,
+                reply_markup: {
+                    inline_keyboard: [
+                        [
+                            { text: "🔄 Refresh Stats", callback_data: "refresh_dashboard" },
+                            { text: "🗑 Close", callback_data: "delete_msg" }
+                        ]
+                    ]
+                }
+            });
+
+        } catch (error) {
+            console.error("Dashboard Error:", error);
+            await ctx.reply(`⚠️ সিস্টেম এরর: ${error.message}`);
+        }
+    });
+
+    // ড্যাশবোর্ড রিফ্রেশ বাটন হ্যান্ডলার
+    botInstance.action("refresh_dashboard", async (ctx) => {
+        try {
+            // এডমিন চেক
+            if (typeof DEVELOPER_ID !== 'undefined' && ctx.from.id.toString() !== DEVELOPER_ID.toString()) {
+                return ctx.answerCbQuery("❌ এক্সেস নেই মামা!", { show_alert: true });
+            }
+
+            const stats = typeof botStats !== 'undefined' ? botStats : { totalMessages: 0, totalImages: 0, totalErrors: 0 };
+            const cloneCount = typeof clonedBots !== 'undefined' ? Object.keys(clonedBots).length : 0;
+            
+            const adminName = ctx.from.first_name
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;");
+
+            // আপটাইম (Safe)
+            let uptimeStr = "Unknown";
+            try {
+                const uptime = process.uptime();
+                const days = Math.floor(uptime / 86400);
+                const hours = Math.floor((uptime % 86400) / 3600);
+                const minutes = Math.floor((uptime % 3600) / 60);
+                const seconds = Math.floor(uptime % 60);
+                uptimeStr = `${days}d ${hours}h ${minutes}m ${seconds}s`;
+            } catch (e) { uptimeStr = "N/A"; }
+
+            // মেমোরি (Safe)
+            let heapUsed = "N/A";
+            let rss = "N/A";
+            try {
+                if (process && typeof process.memoryUsage === 'function') {
+                    const memoryUsage = process.memoryUsage();
+                    heapUsed = (memoryUsage.heapUsed / 1024 / 1024).toFixed(2);
+                    rss = (memoryUsage.rss / 1024 / 1024).toFixed(2);
+                }
+            } catch (e) {}
+
+            const newStatsMsg = 
+                `📊 <b>SB-GPT Admin Panel</b>\n` +
+                `━━━━━━━━━━━━━━━━━━━━━\n` +
+                `👑 <b>Admin:</b> <a href="tg://user?id=${ctx.from.id}">${adminName}</a>\n` +
+                `🆔 <b>ID:</b> <code>${ctx.from.id}</code>\n` +
+                `🖥 <b>Node:</b> ${process.version}\n` +
+                `━━━━━━━━━━━━━━━━━━━━━\n` +
+                `⏱ <b>Uptime:</b> ${uptimeStr}\n` +
+                `🧠 <b>RAM:</b> ${heapUsed} MB / ${rss} MB\n` +
+                `━━━━━━━━━━━━━━━━━━━━━\n` +
+                `📩 <b>Msgs:</b> ${stats.totalMessages || 0} | 🎨 <b>Imgs:</b> ${stats.totalImages || 0}\n` +
+                `⚠️ <b>Errors:</b> ${stats.totalErrors || 0} | 🤖 <b>Clones:</b> ${cloneCount}\n` +
+                `━━━━━━━━━━━━━━━━━━━━━\n` +
+                `🔄 <i>Last Updated:</i> ${new Date().toLocaleTimeString()}`;
+
+            await ctx.editMessageText(newStatsMsg, {
+                parse_mode: 'HTML',
+                disable_web_page_preview: true,
+                reply_markup: {
+                    inline_keyboard: [
+                        [
+                            { text: "🔄 Refresh Stats", callback_data: "refresh_dashboard" },
+                            { text: "🗑 Close", callback_data: "delete_msg" }
+                        ]
+                    ]
+                }
+            });
+            await ctx.answerCbQuery("✅ রিফ্রেশ কমপ্লিট!");
+
+        } catch (error) {
+            console.error("Refresh Error:", error);
+            // মেসেজ এডিট না করা গেলে পপআপ অ্যালার্ট দিবে
+            await ctx.answerCbQuery("⚠️ রিফ্রেশ ফেইলড! (Content Same)"); 
+        }
+    });
+
+    // ডিলিট বাটন হ্যান্ডলার
+    botInstance.action("delete_msg", async (ctx) => {
+        try { await ctx.deleteMessage(); } catch (e) {}
+    });
+
+
+
+
+    // ------------------------------------------------------
+    // ঞ. গ্রুপ এড কমান্ড (/add)
+    // ------------------------------------------------------
+    botInstance.command(['add', 'invite'], async (ctx) => {
+        const userId = ctx.from.id;
+        if (!await checkMembership(ctx, userId)) return sendJoinWarning(ctx, userId);
+
+        const botUsername = ctx.botInfo.username;
+        const addLink = `https://t.me/${botUsername}?startgroup=true`;
+
+        const msg = 
+            "🔥 **আমাকে গ্রুপে নিতে চান?** 🔥\n\n" +
+            "গ্রুপের বোরিং সময় কাটাতে আমাকে এড করুন। আমি সবাইকে মাতিয়ে রাখবো! 😎\n\n" +
+            "👇 নিচের বাটনে ক্লিক করুন:";
+
+        await safeReply(ctx, msg, {
+            parse_mode: 'Markdown',
+            reply_markup: {
+                inline_keyboard: [[{ text: "➕ Add Me to Your Group", url: addLink }]]
+            }
+        });
+    });
+
+    // ------------------------------------------------------
+    // ট. অন্যান্য টুলস (/advice, /translate)
+    // ------------------------------------------------------
+    botInstance.command('advice', async (ctx) => {
+        const userId = ctx.from.id;
+        if (!await checkMembership(ctx, userId)) return sendJoinWarning(ctx, userId);
+
+        ctx.sendChatAction('typing').catch(() => {});
+        try {
+            const advicePrompt = "Give a short, sarcastic but useful life advice in Bengali.";
+            const response = await axios.get(`https://text.pollinations.ai/${encodeURIComponent(advicePrompt)}`);
+            await safeReply(ctx, "💡 **Guru Advice:**\n" + cleanReply(response.data), { parse_mode: 'Markdown' });
+        } catch (e) { await safeReply(ctx, "এখন কোনো জ্ঞান নাই মামা।"); }
+    });
+
+bot.command(['summary', 'short'], async (ctx) => {
+    const txt = ctx.message.text.split(' ').slice(1).join(' ');
+    if(!txt) return safeReply(ctx, "অনেক বড় লেখা দিন, ছোট করে দেব।");
+    try {
+        const res = await axios.get(`https://text.pollinations.ai/${encodeURIComponent("Summarize in Bengali bullets: "+txt)}`);
+        await safeReply(ctx, "📝 **সারসংক্ষেপ:**\n" + cleanReply(res.data));
+    } catch (e) {}
+});
+
+
+    botInstance.command('translate', async (ctx) => {
+        const userId = ctx.from.id;
+        if (!await checkMembership(ctx, userId)) return sendJoinWarning(ctx, userId);
+
+        const textToTranslate = ctx.message.text.split(' ').slice(1).join(' ');
+        if (!textToTranslate) return safeReply(ctx, "🔤 কি অনুবাদ করবো? লিখুন: `/translate I love rice`", { parse_mode: 'Markdown' });
+        
+        ctx.sendChatAction('typing').catch(() => {});
+        try {
+            const prompt = `Translate to Bengali (if English) or English (if Bengali): "${textToTranslate}"`;
+            const response = await axios.get(`https://text.pollinations.ai/${encodeURIComponent(prompt)}`);
+            await safeReply(ctx, "🔤 **Translation:**\n" + cleanReply(response.data), { parse_mode: 'Markdown' });
+        } catch (e) { await safeReply(ctx, "⚠️ ট্রান্সলেশন ফেইলড।"); }
+    });
+
+    // ==========================================================
+    // ১৩. টেক্সট মেসেজ হ্যান্ডলার (ফিক্সড - গ্রুপ ও পার্সোনাল উভয়ের জন্য)
+    // ==========================================================
+    botInstance.on('text', async (ctx) => {
+        // ১. মেসেজ ভ্যালিডেশন
+        if (!ctx.message || !ctx.message.text) return;
+        const text = ctx.message.text;
+        
+        // ২. স্ল্যাশ (/) দিয়ে শুরু হলে ইগনোর করবে (কারণ ওগুলো কমান্ড)
+        if (text.startsWith('/')) return;
+
+        const userId = ctx.from.id;
+        const chatId = ctx.chat.id;
+
+        // ৩. মেম্বারশিপ চেক (গ্রুপে বারবার চেক করে বিরক্ত করবে না, শুধু কমান্ডে চেক করবে)
+        // তবে কেউ যদি প্রাইভেটে মেসেজ দেয়, তখন চেক করবে।
+        const isPrivate = ctx.chat.type === 'private';
+        if (isPrivate) {
+            const isMember = await checkMembership(ctx, userId);
+            if (!isMember) return sendJoinWarning(ctx, userId);
+        }
+
+        // ৪. টাইপিং ইন্ডিকেটর (লং পোলিং সহ)
+        ctx.sendChatAction('typing').catch(() => {});
+        let typingInterval = setInterval(() => ctx.sendChatAction('typing').catch(() => {}), 4000);
+
+        try {
+            // ৫. মেমোরি লোড করা
+            const history = chatMemory[chatId] ? chatMemory[chatId].join('\n') : "";
+            const userFirst = ctx.from.first_name || "Friend";
+            
+            // ৬. স্মার্ট প্রম্পট জেনারেশন
+            const finalPrompt = 
+                `${systemPrompt}\n\n` +
+                `CONTEXT: User Name: "${userFirst}". Platform: Telegram.\n` +
+                `HISTORY:\n${history}\n\n` +
+                `USER SAYS: ${text}\n` +
+                `SB-GPT REPLY:`;
+            
+            // ৭. এপিআই কল
+            const response = await axios.get(`https://text.pollinations.ai/${encodeURIComponent(finalPrompt)}`);
+            
+            // টাইপিং বন্ধ
+            clearInterval(typingInterval);
+
+            // ৮. টেক্সট ক্লিনিং (বিজ্ঞাপন রিমুভ)
+            const aiRawText = cleanReply(response.data); 
+
+            if (!aiRawText) throw new Error("Empty response from AI");
+
+            // ৯. ইমোজি রিঅ্যাকশন (যদি টেক্সট ঠিক থাকে)
+            let reactionEmoji = '👀'; 
+            let replyText = aiRawText;
+
+            // যদি AI ইমোজি দিয়ে শুরু করে, সেটা আলাদা করা
+            if (typeof aiRawText === 'string' && aiRawText.includes('|')) {
+                const parts = aiRawText.split('|');
+                const potentialEmoji = parts[0].trim();
+                // ইমোজি সাধারণত ছোট হয় এবং ইউনিকোড ক্যারেক্টার
+                if (potentialEmoji.length <= 4) { 
+                    reactionEmoji = potentialEmoji;
+                    replyText = parts.slice(1).join('|').trim();
+                }
+            }
+
+            // ১০. মেসেজে রিঅ্যাকশন দেওয়া
+            try {
+                await ctx.telegram.setMessageReaction(chatId, ctx.message.message_id, {
+                    reaction: [{ type: 'emoji', emoji: reactionEmoji }]
+                });
+            } catch (e) {
+                // কিছু গ্রুপে রিঅ্যাকশন অফ থাকতে পারে, তাই এরর ইগনোর করা হলো
+            }
+
+            // ১১. মেমোরি আপডেট
+            updateMemory(chatId, "User", text);
+            updateMemory(chatId, "AI", replyText);
+
+            // ১২. রিপ্লাই পাঠানো
+            await safeReply(ctx, replyText, {
+                reply_to_message_id: ctx.message.message_id,
+                parse_mode: 'Markdown'
+            });
+
+        } catch (error) {
+            clearInterval(typingInterval);
+            console.error(`AI Chat Error [${userId}]:`, error.message);
+            
+            // সার্ভার বিজি থাকলে ইউজারকে জানানো (শুধুমাত্র প্রাইভেট চ্যাটে, গ্রুপে নয়)
+            if (error.response && error.response.status === 429 && isPrivate) {
+                await safeReply(ctx, "🤯 **মাথা গরম হয়ে গেছে!** (Server Busy)\nএকটু আস্তে মেসেজ দেন বস। 😮‍💨", { reply_to_message_id: ctx.message.message_id, parse_mode: 'Markdown' });
+            }
+        }
+    });
+}
